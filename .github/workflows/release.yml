@@ -5,87 +5,69 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
-# Read-only by default: the build jobs run third-party actions, dependency
+# Read-only by default: the build job runs third-party actions, dependency
 # build scripts and install hooks, none of which may hold a token that can
 # publish. Only the job that creates the release asks for more.
 permissions:
   contents: read
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      matrix:
-        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
-    steps:
-      - uses: actions/checkout@v7
-      # A v* tag can be neither moved nor deleted, so one that disagrees with the
-      # version the agent reports stops here, before anything is published.
-      # Allows both exact v<Cargo.toml version> (e.g. v1.3.1) and suffixed tags
-      # (e.g. v1.3.1-macos.1).
-      - if: startsWith(github.ref, 'refs/tags/')
-        run: |
-          V=v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-          case "$GITHUB_REF_NAME" in
-            "$V" | "$V"-*) ;;
-            *) echo "::error::tag $GITHUB_REF_NAME disagrees with Cargo.toml $V (expected $V or ${V}-*)"; exit 1 ;;
-          esac
-      # The toolchain comes from rust-toolchain.toml; cross builds with it.
-      - run: rustup toolchain install && rustup target add ${{ matrix.target }}
-      - run: cargo install --locked cross
-      - run: cross build --release --locked --target ${{ matrix.target }}
-      # install.sh downloads exactly this name; changing it breaks every
-      # install command the hub issues.
-      - run: cp "target/${{ matrix.target }}/release/monitor-agent" "monitor-agent-${{ matrix.target }}"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.target }}
-          path: monitor-agent-${{ matrix.target }}
-
   build-macos:
-    # macOS runners are arm64, so aarch64-apple-darwin is built natively and
-    # x86_64-apple-darwin is cross-compiled against the same universal SDK.
+    # Single macos-latest (arm64) runner builds both macOS architectures back-to-back
+    # so dependencies are fetched once and only one macOS runner slot is needed.
     runs-on: macos-latest
     timeout-minutes: 30
-    strategy:
-      matrix:
-        target: [aarch64-apple-darwin, x86_64-apple-darwin]
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@v7
+      # Reject tags that disagree with Cargo.toml before building or publishing.
+      # Allows both exact v<Cargo.toml version> (e.g. v1.3.1) and suffixed tags
+      # (e.g. v1.3.1-macos.1).
       - if: startsWith(github.ref, 'refs/tags/')
+        name: Verify tag matches Cargo.toml version
         run: |
           V=v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
           case "$GITHUB_REF_NAME" in
             "$V" | "$V"-*) ;;
             *) echo "::error::tag $GITHUB_REF_NAME disagrees with Cargo.toml $V (expected $V or ${V}-*)"; exit 1 ;;
           esac
-      # The toolchain comes from rust-toolchain.toml.
-      - run: rustup toolchain install && rustup target add ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }}
-      # install-macos.sh downloads exactly this name.
-      - run: |
-          cp "target/${{ matrix.target }}/release/monitor-agent" "monitor-agent-${{ matrix.target }}"
-          file "monitor-agent-${{ matrix.target }}"
+      # The toolchain version is pinned in rust-toolchain.toml.
+      - name: Install Rust toolchain and macOS targets
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      # install-macos.sh downloads monitor-agent-{aarch64,x86_64}-apple-darwin.
+      - name: Build aarch64-apple-darwin
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cp target/aarch64-apple-darwin/release/monitor-agent monitor-agent-aarch64-apple-darwin
+          file monitor-agent-aarch64-apple-darwin
+      - name: Build x86_64-apple-darwin
+        run: |
+          cargo build --release --locked --target x86_64-apple-darwin
+          cp target/x86_64-apple-darwin/release/monitor-agent monitor-agent-x86_64-apple-darwin
+          file monitor-agent-x86_64-apple-darwin
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.target }}
-          path: monitor-agent-${{ matrix.target }}
+          name: macos-binaries
+          if-no-files-found: error
+          path: |
+            monitor-agent-aarch64-apple-darwin
+            monitor-agent-x86_64-apple-darwin
 
   release:
-    needs: [build, build-macos]
+    needs: [build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
-          merge-multiple: true
+          name: macos-binaries
       # Optional Ed25519 signing: when AGENT_SIGNING_KEY (or SIGNING_KEY) is
-      # configured, sign every Linux and macOS binary and verify each .sig
-      # before publishing. When unset, skip .sig generation cleanly and rely on
+      # configured, sign both macOS binaries and verify each .sig before
+      # publishing. When unset, skip .sig generation cleanly and rely on
       # sha256sums.txt (zero-secret release mode).
       - name: Optional Ed25519 signing
         run: |
@@ -102,8 +84,8 @@ jobs:
           else
             openssl pkey -in "$RUNNER_TEMP/key.pem" -pubout -out "$RUNNER_TEMP/pub.pem"
           fi
-          for b in monitor-agent-*-musl monitor-agent-*-darwin; do
-            [ -f "$b" ] || continue
+          for b in monitor-agent-aarch64-apple-darwin monitor-agent-x86_64-apple-darwin; do
+            [ -f "$b" ] || { echo "::error::missing artifact $b"; exit 1; }
             openssl pkeyutl -sign -inkey "$RUNNER_TEMP/key.pem" -rawin -in "$b" -out "$b.sig"
             openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/pub.pem" -rawin -in "$b" -sigfile "$b.sig"
           done
@@ -111,21 +93,24 @@ jobs:
           AGENT_SIGNING_KEY: ${{ secrets.AGENT_SIGNING_KEY }}
           SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
           AGENT_SIGNING_PUBKEY: ${{ vars.AGENT_SIGNING_PUBKEY }}
-      # sha256sums.txt is generated inside bin/, so the names in it are bare;
-      # matching *-musl and *-darwin keeps any .sig files out of sha256sums.txt.
+      # sha256sums.txt is generated inside bin/ with standard two-space format
+      # (<sha256>  <filename>), matching install-macos.sh and sha256sum -c.
       - name: Package and verify checksums
         run: |
-          mkdir -p bin && mv monitor-agent-* bin/
+          mkdir -p bin
+          mv monitor-agent-aarch64-apple-darwin monitor-agent-x86_64-apple-darwin bin/
+          for sig in monitor-agent-*.sig; do
+            [ -f "$sig" ] || continue
+            mv "$sig" bin/
+          done
           (
             cd bin
-            LC_ALL=C sha256sum monitor-agent-*-musl monitor-agent-*-darwin > sha256sums.txt
+            LC_ALL=C sha256sum monitor-agent-aarch64-apple-darwin monitor-agent-x86_64-apple-darwin > sha256sums.txt
             sha256sum -c sha256sums.txt
           )
           cat bin/sha256sums.txt
       # A manual dispatch builds, verifies and checksums the binaries; only a
       # tag publishes, so the path can be exercised without cutting a release.
-      # gh ships on the runner, keeping a third-party action out of the
-      # contents:write step.
       - if: startsWith(github.ref, 'refs/tags/')
         name: Publish GitHub Release
         run: |
