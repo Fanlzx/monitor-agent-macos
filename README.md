@@ -28,21 +28,35 @@
 
 ### 1. 使用节点 Token 安装
 
-在官方 Hub 面板新增节点获取 `token` 后运行：
+在官方 Hub 面板新增节点获取 `token` 后运行（推荐通过环境变量 `MONITOR_TOKEN` 传入，避免凭据暴露在 Shell 历史与进程列表 `ps aux` 中）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Fanlzx/monitor-agent-macos/main/install-macos.sh | bash -s -- \
-  --server https://your-hub --token <TOKEN>
+# 1) 交互读入 Token（不回显、不写入 Shell 历史与 ps aux）
+printf 'MONITOR_TOKEN: '; IFS= read -r -s MONITOR_TOKEN; printf '\n'; export MONITOR_TOKEN
+
+# 2) 执行安装并清除当前会话环境变量
+curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/Fanlzx/monitor-agent-macos/main/install-macos.sh | bash -s -- \
+  --server https://your-hub
+unset MONITOR_TOKEN
 ```
 
-### 2. 使用批量注册密钥安装（`--register-key`）
+> 亦支持通过 `--token <TOKEN>` 参数直接传入（不建议在多用户主机或共享终端中使用）。
 
-直接调用官方 Hub 的 `POST /api/agent/register` 接口自动注册节点并启动：
+### 2. 使用批量注册密钥安装（`MONITOR_REGISTER_KEY` / `--register-key`）
+
+直接调用官方 Hub 的 `POST /api/agent/register` 接口自动注册节点并启动（批量注册密钥权限较高，强烈建议通过环境变量 `MONITOR_REGISTER_KEY` 传入）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Fanlzx/monitor-agent-macos/main/install-macos.sh | bash -s -- \
-  --server https://your-hub --register-key <KEY> --name "My Mac"
+# 1) 交互读入批量注册密钥（不回显、不写入 Shell 历史与 ps aux）
+printf 'MONITOR_REGISTER_KEY: '; IFS= read -r -s MONITOR_REGISTER_KEY; printf '\n'; export MONITOR_REGISTER_KEY
+
+# 2) 执行安装并清除当前会话环境变量
+curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/Fanlzx/monitor-agent-macos/main/install-macos.sh | bash -s -- \
+  --server https://your-hub --name "My Mac"
+unset MONITOR_REGISTER_KEY
 ```
+
+> 亦支持通过 `--register-key <KEY>` 参数传入。
 
 ---
 
@@ -50,13 +64,13 @@ curl -fsSL https://raw.githubusercontent.com/Fanlzx/monitor-agent-macos/main/ins
 
 ```bash
 # 查看 LaunchAgent 运行状态、配置摘要与最近日志
-curl -fsSL https://raw.githubusercontent.com/Fanlzx/monitor-agent-macos/main/install-macos.sh | bash -s -- --status
+curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/Fanlzx/monitor-agent-macos/main/install-macos.sh | bash -s -- --status
 
 # 原地升级（自动复用 ~/monitor-agent/agent.env 中的 Hub 地址、Token 与参数）
-curl -fsSL https://raw.githubusercontent.com/Fanlzx/monitor-agent-macos/main/install-macos.sh | bash -s -- --upgrade
+curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/Fanlzx/monitor-agent-macos/main/install-macos.sh | bash -s -- --upgrade
 
 # 卸载 LaunchAgent 与 ~/monitor-agent/（默认保留日志并提示路径）
-curl -fsSL https://raw.githubusercontent.com/Fanlzx/monitor-agent-macos/main/install-macos.sh | bash -s -- --uninstall
+curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/Fanlzx/monitor-agent-macos/main/install-macos.sh | bash -s -- --uninstall
 
 # 实时查看运行日志
 tail -f ~/Library/Logs/monitor-agent.log
@@ -70,7 +84,7 @@ tail -f ~/Library/Logs/monitor-agent.log
 | `~/monitor-agent/agent.env` | `0600` | Hub 地址、Token 与启动参数 |
 | `~/monitor-agent/run.sh` | `0755` | 绝对路径启动脚本（不依赖 `launchd` 默认 `PATH`） |
 | `~/Library/LaunchAgents/com.monitor.agent.plist` | `0644` | 用户态 LaunchAgent 配置（`RunAtLoad` / `KeepAlive` / `ProcessType=Background`） |
-| `~/Library/Logs/monitor-agent.log` | — | 标准输出与错误日志 |
+| `~/Library/Logs/monitor-agent.log` | `0600` | 标准输出与错误日志 |
 
 ---
 
@@ -81,18 +95,18 @@ tail -f ~/Library/Logs/monitor-agent.log
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `--server <url>` | 必填 | Hub 地址，如 `https://your-hub`（也支持环境变量 `MONITOR_SERVER`） |
-| `--token <token>` | 必填* | Hub 面板生成的节点 Token（也支持环境变量 `MONITOR_TOKEN`） |
+| `--token <token>` | 必填* | Hub 面板生成的节点 Token（推荐通过环境变量 `MONITOR_TOKEN` 传入，避免暴露在 Shell 历史与 `ps aux` 中） |
 | `--interval <secs>` | `1` | 上报间隔秒数，范围 `1–3600` |
 | `--iface <list>` | 自动 | 指定或排除统计流量的完整网卡名（逗号分隔，也支持 `MONITOR_IFACE`）：<br>• `--iface en0`：仅统计 `en0`<br>• `--iface -en1`：从默认统计集合中排除 `en1` |
 | `--insecure` | 关闭 | 允许向非回环地址的远程 Hub 使用明文 `http://` / `ws://`（仅限无 TLS 的内网/IP 端口场景） |
 
-> \*使用 `install-macos.sh` 时可用 `--register-key <key>`（可配合 `--name <name>`）替代 `--token`。
+> \*使用 `install-macos.sh` 时可用环境变量 `MONITOR_REGISTER_KEY` 或参数 `--register-key <key>`（可配合 `--name <name>`）替代 Token。
 
 ### 安装脚本扩展参数
 
 | 参数 | 说明 |
 |---|---|
-| `--register-key <key>` | 批量注册密钥（兼容别名 `--register`），配合 `--name <name>` 指定节点名 |
+| `--register-key <key>` | 批量注册密钥（兼容别名 `--register`，推荐通过环境变量 `MONITOR_REGISTER_KEY` 传入），配合 `--name <name>` 指定节点名 |
 | `--version <tag\|latest>` | 指定安装的 Release tag，默认 `latest` |
 | `--repo <owner/repo>` | 自定义 GitHub Releases 仓库，默认 `Fanlzx/monitor-agent-macos` |
 | `--binary <path>` | 使用本地 macOS 二进制离线安装 |
@@ -103,10 +117,26 @@ tail -f ~/Library/Logs/monitor-agent.log
 ### 手动前台运行
 
 ```bash
-./monitor-agent --server https://your-hub --token <TOKEN> --interval 1
+# 1) 交互读入 Token（避免凭据暴露在 Shell 历史与 ps aux 中）
+printf 'MONITOR_TOKEN: '; IFS= read -r -s MONITOR_TOKEN; printf '\n'; export MONITOR_TOKEN
+
+# 2) 前台启动
+./monitor-agent --server https://your-hub --interval 1
+unset MONITOR_TOKEN
 ```
 
 启动时会打印 `counting traffic on: ...`，便于确认实际计入流量的网卡集合。
+
+---
+
+## 安全说明
+
+- **零私钥模式的校验边界**：默认发布流程采用零私钥模式，`sha256sums.txt` 与二进制同源托管于 GitHub Releases，可防传输损坏及重定向降级，但**无法防御 GitHub 账号或 Release 资产被同源篡改**。
+  - **构建溯源证明**：正式 Release 会通过 GitHub Build Provenance Attestation 为两个 macOS 二进制生成原生 SLSA 构建溯源证明，下载后可使用 `gh attestation verify <binary> --owner Fanlzx` 核验。
+  - **高安全场景建议**：安装脚本与二进制均建议固定到具体 Release tag / commit SHA，并显式传入 `--sha256 <hex>`（或下载审计后使用 `--binary` 离线安装）；如需独立离线信任根，可自行配置受保护的 GitHub `environment` 与 Ed25519 签名私钥，并在安装时通过 `--pubkey` 强制校验 `.sig`。
+- **凭据最小暴露**：优先使用环境变量 `MONITOR_TOKEN` / `MONITOR_REGISTER_KEY` 传递凭据，避免 Token 或批量注册密钥残留在 Shell 历史文件及 `ps aux` 进程参数中。
+- **Hub 信任边界**：探针会按已连接 Hub 下发的 `ping.tasks` 执行 TCP 连通性探测且不对目标网段做额外隔离，**请仅连接可信的自建 Hub**，切勿接入不可信或公用第三方 Hub，以防被用于探测本机服务或内网端口。
+- **TLS 校验说明**：二进制内置 `rustls` 与 `webpki-roots` 且不提供跳过 `wss://` 证书校验的开关，默认不信任 macOS 系统钥匙串中手动导入的企业自签 CA。
 
 ---
 
@@ -136,6 +166,7 @@ cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test --locked
 bash -n install-macos.sh
+shellcheck install-macos.sh
 ```
 
 ### 致谢与许可

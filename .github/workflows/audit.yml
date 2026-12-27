@@ -12,48 +12,104 @@ on:
     - cron: "17 3 * * *"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   audit:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
-      - run: cargo install --locked cargo-audit
+      - run: cargo install --locked cargo-audit --version 0.23.0
       - run: cargo audit
 
-  # Audits the latest release. An advisory that ships in it fails the run only
-  # while main is still affected; once the fix is on main it becomes a warning,
-  # and the pending release is tracked by the release checklist instead.
-  # Advisories on crates that are in Cargo.lock but not compiled in, such as an
-  # optional feature left off, are listed without failing.
+  # Audits the latest release. An advisory or unsound warning that ships in it
+  # fails the run only while main is still affected; once the fix is on main it
+  # becomes a warning, and the pending release is tracked by the release
+  # checklist instead. Yanked crates are surfaced as warnings/notices.
+  # Advisories on crates that are in Cargo.lock but not compiled in (neither
+  # normal nor build dependencies), such as an optional feature left off, are
+  # listed without failing.
   released:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - run: rustup toolchain install
-      - run: cargo install --locked cargo-audit
+      - run: cargo install --locked cargo-audit --version 0.23.0
       - run: |
-          cargo audit --json > main.json || true
-          jq -e '.vulnerabilities.list' main.json > /dev/null
-          git checkout -q "$(gh release view --json tagName -q .tagName)"
-          cargo audit --json > audit.json || true
-          jq -e '.vulnerabilities.list' audit.json > /dev/null
+          set -euo pipefail
+          main_report="$RUNNER_TEMP/main.json"
+          rel_report="$RUNNER_TEMP/audit.json"
+
+          # Query published non-draft, non-prerelease releases without masking API
+          # failures. Handles 0 releases (empty output), a single release, or
+          # multiple releases.
+          tag="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
+            --limit 20 --json tagName,isLatest \
+            -q '(map(select(.isLatest)) | .[0].tagName) // .[0].tagName // empty')"
+          if [ -z "$tag" ]; then
+            echo "::notice::No published releases found; skipping released audit"
+            exit 0
+          fi
+          if ! git rev-parse --verify --quiet "refs/tags/${tag}^{commit}" > /dev/null; then
+            echo "::error::Release tag ${tag} does not resolve to a commit in git history"
+            exit 1
+          fi
+
+          cargo audit --json > "$main_report" || true
+          jq -e '(.vulnerabilities.list | type == "array") and (.warnings | type == "object")' "$main_report" > /dev/null
+
+          # Use --detach + refs/tags/<tag> + trailing -- so tag names can never
+          # be parsed as git options or file pathspecs (`git checkout -- "$tag"`
+          # treats "$tag" as a pathspec and fails on real tags).
+          git checkout -q --detach "refs/tags/${tag}" --
+          cargo audit --json > "$rel_report" || true
+          jq -e '(.vulnerabilities.list | type == "array") and (.warnings | type == "object")' "$rel_report" > /dev/null
+
           failed=0
           while read -r crate id; do
-            if [ -z "$(cargo tree -q -i "$crate" -e normal --target all 2>/dev/null)" ]; then
+            [ -n "$crate" ] || continue
+            if [ -z "$(cargo tree -q -i "$crate" -e normal,build --target all 2>/dev/null)" ]; then
               echo "$crate ($id) is in Cargo.lock but not compiled in"
-            elif jq -e --arg id "$id" 'any(.vulnerabilities.list[]; .advisory.id == $id)' main.json > /dev/null; then
-              echo "::error::$crate ($id) ships in the latest release and is not fixed on main"
+            elif jq -e --arg id "$id" 'any(.vulnerabilities.list[]; .advisory.id == $id)' "$main_report" > /dev/null; then
+              echo "::error::$crate ($id) ships in release $tag and is not fixed on main"
               failed=1
             else
-              echo "::warning::$crate ($id) ships in the latest release; the fix on main reaches users with the next release"
+              echo "::warning::$crate ($id) ships in release $tag; the fix on main reaches users with the next release"
             fi
-          done < <(jq -r '.vulnerabilities.list[] | "\(.package.name)@\(.package.version) \(.advisory.id)"' audit.json)
+          done < <(jq -r '.vulnerabilities.list[] | "\(.package.name)@\(.package.version) \(.advisory.id)"' "$rel_report")
+
+          while read -r crate id; do
+            [ -n "$crate" ] || continue
+            if [ -z "$(cargo tree -q -i "$crate" -e normal,build --target all 2>/dev/null)" ]; then
+              echo "$crate ($id, unsound) is in Cargo.lock but not compiled in"
+            elif jq -e --arg id "$id" \
+              'any((.warnings.unsound // [])[]; (.advisory.id // "\(.package.name)@\(.package.version)") == $id)' "$main_report" > /dev/null; then
+              echo "::error::$crate ($id, unsound) ships in release $tag and is not fixed on main"
+              failed=1
+            else
+              echo "::warning::$crate ($id, unsound) ships in release $tag; the fix on main reaches users with the next release"
+            fi
+          done < <(jq -r '(.warnings.unsound // [])[] | "\(.package.name)@\(.package.version) \(.advisory.id // "\(.package.name)@\(.package.version)")"' "$rel_report")
+
+          while read -r crate pkg_name pkg_ver; do
+            [ -n "$crate" ] || continue
+            if [ -z "$(cargo tree -q -i "$crate" -e normal,build --target all 2>/dev/null)" ]; then
+              echo "$crate (yanked) is in Cargo.lock but not compiled in"
+            elif jq -e --arg name "$pkg_name" --arg ver "$pkg_ver" \
+              'any((.warnings.yanked // [])[]; .package.name == $name and .package.version == $ver)' "$main_report" > /dev/null; then
+              echo "::warning::$crate (yanked) ships in release $tag and is still present on main"
+            else
+              echo "::notice::$crate (yanked) ships in release $tag; main has already moved off this version"
+            fi
+          done < <(jq -r '(.warnings.yanked // [])[] | "\(.package.name)@\(.package.version) \(.package.name) \(.package.version)"' "$rel_report")
+
           exit "$failed"
         env:
           GH_TOKEN: ${{ github.token }}

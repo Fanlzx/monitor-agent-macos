@@ -20,7 +20,7 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Reject tags that disagree with Cargo.toml before building or publishing.
       # Allows both exact v<Cargo.toml version> (e.g. v1.3.1) and suffixed tags
       # (e.g. v1.3.1-macos.1).
@@ -48,7 +48,7 @@ jobs:
           cargo build --release --locked --target x86_64-apple-darwin
           cp target/x86_64-apple-darwin/release/monitor-agent monitor-agent-x86_64-apple-darwin
           file monitor-agent-x86_64-apple-darwin
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-binaries
           if-no-files-found: error
@@ -58,22 +58,32 @@ jobs:
 
   release:
     needs: [build-macos]
+    # Isolate workflow_dispatch dry-runs from release privileges and optional
+    # signing secrets: manual dispatches only execute build-macos, while only
+    # v* tags may sign, attest, and publish a GitHub Release.
+    # If Ed25519 signing secrets (AGENT_SIGNING_KEY / SIGNING_KEY) are enabled,
+    # also configure a protected GitHub Environment restricted to v* tags and
+    # bind this job to it (e.g., `environment: release`).
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: macos-binaries
       # Optional Ed25519 signing: when AGENT_SIGNING_KEY (or SIGNING_KEY) is
       # configured, sign both macOS binaries and verify each .sig before
       # publishing. When unset, skip .sig generation cleanly and rely on
-      # sha256sums.txt (zero-secret release mode).
+      # sha256sums.txt + GitHub Build Provenance Attestation (zero-secret mode).
       - name: Optional Ed25519 signing
         run: |
           KEY="${AGENT_SIGNING_KEY:-${SIGNING_KEY:-}}"
           if [ -z "$KEY" ]; then
-            echo "::notice::No AGENT_SIGNING_KEY or SIGNING_KEY secret configured; skipping .sig generation (publishing sha256sums.txt)"
+            echo "::notice::No AGENT_SIGNING_KEY or SIGNING_KEY secret configured; skipping .sig generation (publishing sha256sums.txt + build provenance attestation)"
             exit 0
           fi
           umask 077
@@ -109,9 +119,16 @@ jobs:
             sha256sum -c sha256sums.txt
           )
           cat bin/sha256sums.txt
-      # A manual dispatch builds, verifies and checksums the binaries; only a
-      # tag publishes, so the path can be exercised without cutting a release.
-      - if: startsWith(github.ref, 'refs/tags/')
+      # Zero-secret native SLSA build provenance attestation for both macOS
+      # binaries (verifiable via `gh attestation verify`).
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            bin/monitor-agent-aarch64-apple-darwin
+            bin/monitor-agent-x86_64-apple-darwin
+      # Publish only on v* tags (also guarded at job level above).
+      - if: startsWith(github.ref, 'refs/tags/v')
         name: Publish GitHub Release
         run: |
           gh release create "$GITHUB_REF_NAME" bin/monitor-agent-* bin/sha256sums.txt \

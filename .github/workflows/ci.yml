@@ -8,6 +8,9 @@ on:
   pull_request:
     paths-ignore: ["**.md", "LICENSE"]
 
+permissions:
+  contents: read
+
 # A new push supersedes any run still in progress for the same ref.
 concurrency:
   group: ci-${{ github.ref }}
@@ -20,24 +23,34 @@ jobs:
     # runs in well under a second.
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The toolchain and its components come from rust-toolchain.toml.
       - run: rustup toolchain install
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
-      # This commit's agent against the latest released hub, through the hub
-      # repository's end-to-end script: the reported fields are checked where
-      # the hub and the themes read them, not only where they are serialized.
-      - uses: actions/checkout@v7
+      # This commit's agent against a pinned release of monitor-hub, through
+      # the hub repository's end-to-end script: the reported fields are checked
+      # where the hub and the themes read them, not only where they are
+      # serialized.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: monitor-probe/monitor
+          ref: 0d55ea20354ccb913dfba9a8b854b37123856315 # v1.6.1
           path: hub
           sparse-checkout: scripts
+          persist-credentials: false
       - run: cargo build
-      - run: |
-          curl -fsSL -o monitor-hub https://github.com/monitor-probe/monitor/releases/latest/download/monitor-hub-x86_64-unknown-linux-musl
+      - name: Download and verify pinned monitor-hub
+        env:
+          MONITOR_HUB_VERSION: v1.6.1
+          MONITOR_HUB_SHA256: 6629e536f7fa9cdb2ad6a27cf74dcb1f7123396e876758f5ccee9055f9870545
+        run: |
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            -o monitor-hub \
+            "https://github.com/monitor-probe/monitor/releases/download/${MONITOR_HUB_VERSION}/monitor-hub-x86_64-unknown-linux-musl"
+          printf '%s  %s\n' "$MONITOR_HUB_SHA256" "monitor-hub" | sha256sum -c -
           chmod +x monitor-hub
       - run: hub/scripts/e2e.sh ./monitor-hub target/debug/monitor-agent
 
@@ -45,10 +58,14 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The toolchain and its components come from rust-toolchain.toml.
       - run: rustup toolchain install
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --locked
-      - run: bash -n install-macos.sh
+      - name: Lint install-macos.sh
+        run: |
+          bash -n install-macos.sh
+          command -v shellcheck >/dev/null || brew install shellcheck
+          shellcheck install-macos.sh

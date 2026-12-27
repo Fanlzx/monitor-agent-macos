@@ -5,7 +5,7 @@
 //! `gethostname`, `proc_listallpids`, `SIOCGIFAFLAG_IN6`) and direct plist
 //! reading so `collect()` forks zero subprocesses per interval.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::fs;
 use std::mem::{self, offset_of};
@@ -45,21 +45,29 @@ const IN6_IFF_DUPLICATED: i32 = 0x0004;
 const IN6_IFF_DETACHED: i32 = 0x0008;
 const IN6_IFF_DEPRECATED: i32 = 0x0010;
 const IN6_IFF_TEMPORARY: i32 = 0x0080;
-const TRANSIENT_IN6_FLAGS: i32 =
-    IN6_IFF_TEMPORARY | IN6_IFF_DEPRECATED | IN6_IFF_TENTATIVE | IN6_IFF_DUPLICATED | IN6_IFF_DETACHED;
+const IN6_IFF_OPTIMISTIC: i32 = 0x0200;
+const IN6_IFF_CLAT46: i32 = 0x1000;
+const TRANSIENT_IN6_FLAGS: i32 = IN6_IFF_TEMPORARY
+    | IN6_IFF_DEPRECATED
+    | IN6_IFF_TENTATIVE
+    | IN6_IFF_DUPLICATED
+    | IN6_IFF_DETACHED
+    | IN6_IFF_OPTIMISTIC
+    | IN6_IFF_CLAT46;
 
 /// Payload union of Darwin's `struct in6_ifreq` (`<netinet6/in6_var.h>`).
 /// Only `addr` (input) and `flags6` (output for `SIOCGIFAFLAG_IN6`) are read;
-/// `_pad` preserves the full 272-byte union size expected by the ioctl number.
+/// `_pad` preserves both the full 272-byte union size and the 8-byte C ABI
+/// alignment expected by `<netinet6/in6_var.h>`.
 #[repr(C)]
 union In6IfreqU {
     addr: libc::sockaddr_in6,
     flags6: libc::c_int,
-    _pad: [u8; 272],
+    _pad: [u64; 34],
 }
 
-/// Matches Darwin `<netinet6/in6_var.h>` `struct in6_ifreq` (288 bytes on both
-/// `aarch64-apple-darwin` and `x86_64-apple-darwin`).
+/// Matches Darwin `<netinet6/in6_var.h>` `struct in6_ifreq` (288 bytes,
+/// 8-byte aligned on both `aarch64-apple-darwin` and `x86_64-apple-darwin`).
 #[repr(C)]
 struct In6Ifreq {
     ifr_name: [libc::c_char; libc::IFNAMSIZ],
@@ -88,7 +96,10 @@ const _: () = {
     assert!(offset_of!(libc::ifmibdata, ifmd_flags) == 20);
     assert!(offset_of!(libc::ifmibdata, ifmd_data) == 52);
 
+    assert!(mem::size_of::<In6IfreqU>() == 272);
+    assert!(mem::align_of::<In6IfreqU>() == 8);
     assert!(mem::size_of::<In6Ifreq>() == 288);
+    assert!(mem::align_of::<In6Ifreq>() == 8);
     assert!(offset_of!(In6Ifreq, ifr_name) == 0);
     assert!(offset_of!(In6Ifreq, ifr_ifru) == 16);
 
@@ -127,10 +138,11 @@ const SKIP_IFACES: &[&str] = &[
     "tap",
 ];
 
-/// Virtual, pseudo, or network filesystem types excluded from local disk totals.
+/// Virtual, pseudo, FUSE, VM-shared, or network filesystem types excluded from
+/// local disk totals even when mounted with `MNT_LOCAL`.
 const SKIP_FSTYPES: &[&str] = &[
     "devfs", "autofs", "volfs", "nullfs", "synthfs", "fdesc", "tmpfs", "ramfs", "mtmfs", "smbfs", "nfs",
-    "afpfs", "webdav", "cddafs",
+    "afpfs", "webdav", "cddafs", "macfuse", "osxfuse", "fusefs", "lifs", "virtiofs", "prl_fs",
 ];
 
 /// System maintenance volumes that are never user storage even if mounted local.
@@ -149,8 +161,16 @@ const SKIP_SYSTEM_VOLUMES: &[&str] = &[
     "/private/var/vm",
 ];
 
+fn has_unit_suffix(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
 pub(super) fn skip_iface(name: &str) -> bool {
-    SKIP_IFACES.iter().any(|p| name.starts_with(p))
+    SKIP_IFACES.iter().any(|&p| match p {
+        "lo" => name == "lo" || has_unit_suffix(name, "lo"),
+        "ap" => has_unit_suffix(name, "ap"),
+        _ => name.starts_with(p),
+    })
 }
 
 /// Stacked interfaces (bridges, bonds, VLAN children, PPPoE) whose bytes are
@@ -162,16 +182,21 @@ fn is_stacked(name: &str) -> bool {
 
 // --------------------------------------------------------------- Collector ---
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CpuSource {
+    ProcessorInfo,
+    HostStats,
+}
+
 pub struct Collector {
     ifaces: Ifaces,
-    prev_cpu: Option<(u64, u64)>,
+    prev_cpu: Option<(CpuSource, (u64, u64))>,
     prev_net_at: Option<Instant>,
     prev_net: HashMap<String, (u64, u64)>,
     /// Static hardware/kernel values cached once at startup (`hw.memsize`,
-    /// `hw.pagesize`, `kern.boottime`).
+    /// `hw.pagesize`, and the initial `kern.boottime` for a stable `boot_id`).
     mem_total: u64,
     page_size: u64,
-    boot_sec: u64,
     boot_stamp: String,
 }
 
@@ -185,8 +210,7 @@ impl Collector {
     pub fn new(ifaces: Ifaces) -> Self {
         let mem_total = sysctl_u64(c"hw.memsize").unwrap_or(0);
         let page_size = detect_page_size();
-        let boot_sec = sysctl_boottime();
-        let boot_stamp = boot_sec.to_string();
+        let boot_stamp = sysctl_boottime().to_string();
         Self {
             ifaces,
             prev_cpu: None,
@@ -194,7 +218,6 @@ impl Collector {
             prev_net: HashMap::new(),
             mem_total,
             page_size,
-            boot_sec,
             boot_stamp,
         }
     }
@@ -251,7 +274,7 @@ impl Collector {
         Metrics {
             boot_id,
             iface: self.ifaces.spec().to_owned(),
-            uptime: uptime(self.boot_sec),
+            uptime: uptime(),
             cpu: self.cpu_percent(),
             load: load_avg(),
             mem_total: self.mem_total,
@@ -271,13 +294,22 @@ impl Collector {
     }
 
     /// CPU busy share since the previous call. The first call has no baseline
-    /// and reports 0 rather than a since-boot average.
+    /// and reports 0 rather than a since-boot average. If the underlying Mach
+    /// source switches between per-CPU widened ticks and host-wide ticks, the
+    /// baseline is reset to prevent spurious spikes.
     fn cpu_percent(&mut self) -> f32 {
-        let Some(now) = cpu_jiffies() else {
+        let Some(sample) = cpu_jiffies() else {
             return 0.0;
         };
-        let pct = self.prev_cpu.map_or(0.0, |prev| busy_percent(prev, now));
-        self.prev_cpu = Some(now);
+        self.cpu_percent_from_sample(sample)
+    }
+
+    fn cpu_percent_from_sample(&mut self, (source, now): (CpuSource, (u64, u64))) -> f32 {
+        let pct = match self.prev_cpu {
+            Some((prev_source, prev)) if prev_source == source => busy_percent(prev, now),
+            _ => 0.0,
+        };
+        self.prev_cpu = Some((source, now));
         pct
     }
 
@@ -430,6 +462,8 @@ fn os_pretty_name_fallback() -> String {
     let field = |flag: &str| -> String {
         std::process::Command::new("/usr/bin/sw_vers")
             .arg(flag)
+            .env_remove("MONITOR_TOKEN")
+            .env_remove("MONITOR_REGISTER_KEY")
             .output()
             .ok()
             .filter(|o| o.status.success())
@@ -505,7 +539,51 @@ fn host_port() -> libc::mach_port_t {
     })
 }
 
-/// `(total ticks, idle ticks)` summed across all CPUs via
+/// RAII guard for a typed Mach VM buffer allocated into `mach_task_self()` by
+/// kernel RPCs such as `host_processor_info`, guaranteeing `vm_deallocate` runs
+/// on every exit path once all borrows of the buffer end.
+struct MachVmGuard<T> {
+    ptr: *mut T,
+    len: usize,
+}
+
+impl<T> MachVmGuard<T> {
+    /// # Safety
+    /// `ptr` must be a non-null, properly aligned Mach VM allocation in
+    /// `mach_task_self()` containing `len` initialized `T` values whose byte
+    /// length fits in `isize` and `libc::vm_size_t`, with exclusive ownership
+    /// transferred to this guard.
+    unsafe fn from_raw(ptr: *mut T, len: usize) -> Self {
+        Self { ptr, len }
+    }
+
+    fn as_slice(&self) -> &[T] {
+        if self.len == 0 {
+            return &[];
+        }
+        // SAFETY: `from_raw`'s safety contract guarantees `self.ptr` is valid
+        // for `self.len` initialized `T` reads until `Drop`, and the returned
+        // slice lifetime is bound to `&self`.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl<T> Drop for MachVmGuard<T> {
+    fn drop(&mut self) {
+        let byte_len = self.len.saturating_mul(mem::size_of::<T>());
+        if !self.ptr.is_null() && byte_len > 0 {
+            // SAFETY: `self.ptr` and `byte_len` match the Mach VM region owned
+            // exclusively by `self`, and `&mut self` ensures no borrows exist.
+            unsafe {
+                #[allow(deprecated)]
+                let task = libc::mach_task_self();
+                libc::vm_deallocate(task, self.ptr as libc::vm_address_t, byte_len as libc::vm_size_t);
+            }
+        }
+    }
+}
+
+/// `(source, (total ticks, idle ticks))` summed across all CPUs via
 /// `host_processor_info(PROCESSOR_CPU_LOAD_INFO)`, falling back to
 /// `host_statistics64(HOST_CPU_LOAD_INFO)`.
 ///
@@ -517,8 +595,10 @@ fn host_port() -> libc::mach_port_t {
 /// 2. `host_statistics64` sums every core into 32-bit `natural_t`, wrapping in
 ///    days on high-core-count Macs; widening per-core ticks to `u64` here
 ///    avoids cross-core 32-bit overflow.
-fn cpu_jiffies() -> Option<(u64, u64)> {
-    cpu_jiffies_per_cpu().or_else(cpu_jiffies_host_stats)
+fn cpu_jiffies() -> Option<(CpuSource, (u64, u64))> {
+    cpu_jiffies_per_cpu()
+        .map(|ticks| (CpuSource::ProcessorInfo, ticks))
+        .or_else(|| cpu_jiffies_host_stats().map(|ticks| (CpuSource::HostStats, ticks)))
 }
 
 fn cpu_jiffies_per_cpu() -> Option<(u64, u64)> {
@@ -527,7 +607,7 @@ fn cpu_jiffies_per_cpu() -> Option<(u64, u64)> {
     let mut count: libc::mach_msg_type_number_t = 0;
     // SAFETY: `host_port()` is a valid Mach host port and all out-pointers are
     // valid; on KERN_SUCCESS the kernel allocates `count` `integer_t` elements
-    // in our task VM that we release via `vm_deallocate` below.
+    // in our task VM that we hand immediately to `MachVmGuard`.
     let rc = unsafe {
         libc::host_processor_info(
             host_port(),
@@ -541,37 +621,26 @@ fn cpu_jiffies_per_cpu() -> Option<(u64, u64)> {
         return None;
     }
 
-    let stride = libc::CPU_STATE_MAX as usize;
     let elems = count as usize;
-    let cpus = (ncpu as usize).min(elems / stride);
+    // SAFETY: `host_processor_info` succeeded and returned a page-aligned Mach
+    // VM buffer of `elems` (`u32`, so `elems * 4 <= 16 GiB < isize::MAX`)
+    // initialized `integer_t` values owned exclusively by this call.
+    let guard = unsafe { MachVmGuard::from_raw(info, elems) };
+    let slice = guard.as_slice();
+
+    let stride = libc::CPU_STATE_MAX as usize;
+    let cpus = (ncpu as usize).min(slice.len() / stride);
     let mut total = 0u64;
     let mut idle = 0u64;
-    {
-        // SAFETY: `info` points to `elems` readable `integer_t` values owned by
-        // this call until `vm_deallocate`; `cpus * stride <= elems`.
-        let slice = unsafe { std::slice::from_raw_parts(info, elems) };
-        for cpu in 0..cpus {
-            let base = cpu * stride;
-            let user = u64::from(slice[base + libc::CPU_STATE_USER as usize] as u32);
-            let system = u64::from(slice[base + libc::CPU_STATE_SYSTEM as usize] as u32);
-            let cpu_idle = u64::from(slice[base + libc::CPU_STATE_IDLE as usize] as u32);
-            let nice = u64::from(slice[base + libc::CPU_STATE_NICE as usize] as u32);
-            total = total
-                .saturating_add(user)
-                .saturating_add(system)
-                .saturating_add(cpu_idle)
-                .saturating_add(nice);
-            idle = idle.saturating_add(cpu_idle);
-        }
-    }
-
-    let byte_len = elems.saturating_mul(mem::size_of::<libc::integer_t>());
-    // SAFETY: `info` and `byte_len` match the allocation returned by
-    // `host_processor_info`, and `slice` above has ended its borrow.
-    unsafe {
-        #[allow(deprecated)]
-        let task = libc::mach_task_self();
-        libc::vm_deallocate(task, info as libc::vm_address_t, byte_len as libc::vm_size_t);
+    for cpu in 0..cpus {
+        let base = cpu * stride;
+        let user = u64::from(slice[base + libc::CPU_STATE_USER as usize] as u32);
+        let system = u64::from(slice[base + libc::CPU_STATE_SYSTEM as usize] as u32);
+        let cpu_idle = u64::from(slice[base + libc::CPU_STATE_IDLE as usize] as u32);
+        let nice = u64::from(slice[base + libc::CPU_STATE_NICE as usize] as u32);
+        total =
+            total.saturating_add(user).saturating_add(system).saturating_add(cpu_idle).saturating_add(nice);
+        idle = idle.saturating_add(cpu_idle);
     }
 
     (cpus > 0).then_some((total, idle))
@@ -610,15 +679,39 @@ fn load_avg() -> [f32; 3] {
     if unsafe { libc::getloadavg(buf.as_mut_ptr(), 3) } != 3 {
         return [0.0; 3];
     }
-    buf.map(|v| if v.is_finite() && v >= 0.0 { round2(v as f32) as f32 } else { 0.0 })
+    buf.map(sanitize_load_sample)
 }
 
-fn uptime(boot_sec: u64) -> u64 {
+fn sanitize_load_sample(v: f64) -> f32 {
+    if !v.is_finite() || v <= 0.0 {
+        return 0.0;
+    }
+    let f = v as f32;
+    if !f.is_finite() {
+        return 0.0;
+    }
+    let rounded = round2(f) as f32;
+    if rounded.is_finite() && rounded >= 0.0 {
+        rounded
+    } else {
+        0.0
+    }
+}
+
+/// Computes host uptime by reading `kern.boottime` live on each sample and
+/// subtracting it from wall-clock `SystemTime::now()`. XNU adjusts
+/// `kern.boottime` when NTP steps the system clock, so reading it live avoids
+/// permanent drift (matching macOS `uptime(1)` with a single <1us `sysctl`).
+fn uptime() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    uptime_from(sysctl_boottime(), now)
+}
+
+fn uptime_from(boot_sec: u64, now_sec: u64) -> u64 {
     if boot_sec == 0 {
         return 0;
     }
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    now.saturating_sub(boot_sec)
+    now_sec.saturating_sub(boot_sec)
 }
 
 /// Live process count via `libproc`'s `proc_listallpids`.
@@ -706,6 +799,7 @@ fn swap_usage() -> (u64, u64) {
 
 // ----------------------------------------------------------------- disk ---
 
+#[derive(Clone)]
 struct MountEntry {
     fstype: String,
     device: String,
@@ -797,15 +891,25 @@ fn disk_dedup_key(fstype: &str, device: &str) -> String {
 }
 
 fn aggregate_disks(entries: &[MountEntry]) -> (u64, u64) {
-    let mut seen = HashSet::new();
-    let mut total = 0u64;
-    let mut used = 0u64;
+    // Keyed by deduplication key (`apfs:diskN` for APFS containers, or full
+    // device path otherwise). Stores `(f_blocks, total_bytes, used_bytes)` so
+    // when multiple volumes in one APFS container are mounted (e.g. a
+    // quota-limited subvolume alongside an unconstrained volume), we select the
+    // volume with the largest `f_blocks` (true container capacity) instead of
+    // whichever mount appeared first.
+    let mut pools: HashMap<String, (u64, u64, u64)> = HashMap::new();
 
     for e in entries {
         if (e.flags & (libc::MNT_LOCAL as u32)) == 0 {
             continue;
         }
         if (e.flags & (libc::MNT_DONTBROWSE as u32)) != 0 {
+            continue;
+        }
+        // Skip read-only external disk images (e.g. mounted `.dmg` installers)
+        // under `/Volumes/*`, without filtering macOS's read-only Signed System
+        // Volume mounted at `/`.
+        if e.mount_point.starts_with("/Volumes/") && (e.flags & (libc::MNT_RDONLY as u32)) != 0 {
             continue;
         }
         // macOS Signed System Volume mounts `/` as a sealed APFS snapshot
@@ -821,11 +925,21 @@ fn aggregate_disks(entries: &[MountEntry]) -> (u64, u64) {
             continue;
         }
         let key = disk_dedup_key(&e.fstype, &e.device);
-        if !seen.insert(key) {
-            continue;
-        }
         let vol_total = e.blocks.saturating_mul(e.block_size);
         let vol_used = e.blocks.saturating_sub(e.blocks_free).saturating_mul(e.block_size);
+        pools
+            .entry(key)
+            .and_modify(|best| {
+                if e.blocks > best.0 || (e.blocks == best.0 && vol_total > best.1) {
+                    *best = (e.blocks, vol_total, vol_used);
+                }
+            })
+            .or_insert((e.blocks, vol_total, vol_used));
+    }
+
+    let mut total = 0u64;
+    let mut used = 0u64;
+    for (_, vol_total, vol_used) in pools.into_values() {
         total = total.saturating_add(vol_total);
         used = used.saturating_add(vol_used);
     }
@@ -862,6 +976,15 @@ fn net_ifaces() -> Vec<IfaceStat> {
     net_ifaces_by_index()
 }
 
+fn alldata_buffer_layout(len: usize, elem_size: usize) -> Option<(usize, usize)> {
+    if elem_size == 0 {
+        return None;
+    }
+    let count = (len / elem_size).checked_add(4)?;
+    let buf_len = count.checked_mul(elem_size)?;
+    Some((count, buf_len))
+}
+
 fn net_ifaces_alldata() -> Option<Vec<IfaceStat>> {
     let mut mib =
         [libc::CTL_NET, libc::PF_LINK, libc::NETLINK_GENERIC, libc::IFMIB_IFALLDATA, 0, libc::IFDATA_GENERAL];
@@ -875,10 +998,9 @@ fn net_ifaces_alldata() -> Option<Vec<IfaceStat>> {
     }
     // Retry once if new interfaces appear between sizing and reading.
     for _ in 0..2 {
-        let count = len / elem_size + 4;
+        let (count, mut buf_len) = alldata_buffer_layout(len, elem_size)?;
         // SAFETY: `libc::ifmibdata` is a plain C struct; all-zero is valid.
         let mut buf: Vec<libc::ifmibdata> = vec![unsafe { mem::zeroed() }; count];
-        let mut buf_len = count * elem_size;
         // SAFETY: `buf` is aligned to `align_of::<ifmibdata>()` (4) and valid
         // for writes of `buf_len` bytes.
         let rc = unsafe {
@@ -888,7 +1010,7 @@ fn net_ifaces_alldata() -> Option<Vec<IfaceStat>> {
             let n = (buf_len / elem_size).min(buf.len());
             return Some(buf[..n].iter().filter_map(iface_stat_from_mib).collect());
         }
-        len = buf_len.max(len.saturating_add(4 * elem_size));
+        len = buf_len.max(len.saturating_add(4usize.saturating_mul(elem_size)));
     }
     None
 }
@@ -1053,12 +1175,13 @@ fn collect_transient_v6(candidates: &[(String, IpAddr)]) -> Vec<Ipv6Addr> {
         .collect()
 }
 
-fn ipv6_addr_flags(fd: RawFd, iface_name: &str, addr: Ipv6Addr) -> Option<i32> {
+fn init_in6_ifreq(iface_name: &str, addr: Ipv6Addr) -> Option<In6Ifreq> {
     let name_bytes = iface_name.as_bytes();
     if name_bytes.is_empty() || name_bytes.len() >= libc::IFNAMSIZ {
         return None;
     }
-    // SAFETY: `In6Ifreq` is a plain C struct/union; all-zero is valid.
+    // SAFETY: `In6Ifreq` is a plain C struct/union; all-zero is valid and keeps
+    // the trailing 244 union bytes zero-initialized across the `ioctl`.
     let mut req: In6Ifreq = unsafe { mem::zeroed() };
     for (dst, &src) in req.ifr_name.iter_mut().zip(name_bytes.iter()) {
         *dst = src as libc::c_char;
@@ -1068,10 +1191,18 @@ fn ipv6_addr_flags(fd: RawFd, iface_name: &str, addr: Ipv6Addr) -> Option<i32> {
     sin6.sin6_len = mem::size_of::<libc::sockaddr_in6>() as u8;
     sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
     sin6.sin6_addr.s6_addr = addr.octets();
-    req.ifr_ifru = In6IfreqU { addr: sin6 };
+    // Write `addr` in place rather than constructing a temporary `In6IfreqU`
+    // value so the zero-initialized tail bytes `[28..272]` are preserved.
+    req.ifr_ifru.addr = sin6;
+    Some(req)
+}
+
+fn ipv6_addr_flags(fd: RawFd, iface_name: &str, addr: Ipv6Addr) -> Option<i32> {
+    let mut req = init_in6_ifreq(iface_name, addr)?;
 
     // SAFETY: `fd` is an open AF_INET6 socket, `SIOCGIFAFLAG_IN6` expects a
-    // mutable pointer to `struct in6_ifreq` (288 bytes), and `req` is valid.
+    // mutable pointer to `struct in6_ifreq` (288 bytes, 8-byte aligned), and
+    // `req` is fully initialized.
     if unsafe { libc::ioctl(fd, SIOCGIFAFLAG_IN6, &mut req) } != 0 {
         return None;
     }
@@ -1094,6 +1225,8 @@ fn conn_counts() -> (u32, u32) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     #[test]
@@ -1217,12 +1350,12 @@ mod tests {
         assert_eq!(unique.len(), SKIP_IFACES.len(), "SKIP_IFACES contains duplicate prefixes");
 
         for name in [
-            "lo0", "utun0", "utun1024", "awdl0", "llw0", "bridge0", "vmenet0", "vmnet1", "anpi0", "ap1",
-            "gif0", "stf0", "awq0", "nan0", "feth0", "iptap0", "pktap0", "XHC20",
+            "lo", "lo0", "utun0", "utun1024", "awdl0", "llw0", "bridge0", "vmenet0", "vmnet1", "anpi0",
+            "ap0", "ap1", "gif0", "stf0", "awq0", "nan0", "feth0", "iptap0", "pktap0", "XHC20",
         ] {
             assert!(skip_iface(name), "{name} should be skipped");
         }
-        for name in ["en0", "en1", "en7", "pdp_ip0", "ppp0"] {
+        for name in ["en0", "en1", "en7", "pdp_ip0", "ppp0", "local0", "apple0", "api0"] {
             assert!(!skip_iface(name), "{name} should not be skipped");
         }
 
@@ -1264,9 +1397,131 @@ mod tests {
         assert!(is_transient_v6_flags(IN6_IFF_TENTATIVE));
         assert!(is_transient_v6_flags(IN6_IFF_DUPLICATED));
         assert!(is_transient_v6_flags(IN6_IFF_DETACHED));
+        assert!(is_transient_v6_flags(IN6_IFF_OPTIMISTIC));
+        assert!(is_transient_v6_flags(IN6_IFF_CLAT46));
         assert!(!is_transient_v6_flags(0));
         assert!(!is_transient_v6_flags(0x0040)); // IN6_IFF_AUTOCONF
         assert!(!is_transient_v6_flags(0x0400)); // IN6_IFF_SECURED
+    }
+
+    #[test]
+    fn in6_ifreq_abi_alignment_and_zero_tail_preservation() {
+        assert_eq!(mem::size_of::<In6IfreqU>(), 272);
+        assert_eq!(mem::align_of::<In6IfreqU>(), 8);
+        assert_eq!(mem::size_of::<In6Ifreq>(), 288);
+        assert_eq!(mem::align_of::<In6Ifreq>(), 8);
+        assert_eq!(offset_of!(In6Ifreq, ifr_name), 0);
+        assert_eq!(offset_of!(In6Ifreq, ifr_ifru), 16);
+
+        assert!(init_in6_ifreq("", Ipv6Addr::LOCALHOST).is_none());
+        assert!(init_in6_ifreq("0123456789abcdef", Ipv6Addr::LOCALHOST).is_none());
+
+        let req = init_in6_ifreq("lo0", Ipv6Addr::LOCALHOST).expect("valid interface name");
+        // SAFETY: `init_in6_ifreq` zero-initialized the entire union and wrote
+        // the 28-byte padding-free `sockaddr_in6` in place, so all 272 bytes of
+        // `ifr_ifru` are initialized and valid to read as bytes.
+        let union_bytes = unsafe {
+            std::slice::from_raw_parts(ptr::addr_of!(req.ifr_ifru).cast::<u8>(), mem::size_of::<In6IfreqU>())
+        };
+        let addr_len = mem::size_of::<libc::sockaddr_in6>();
+        assert_eq!(addr_len, 28);
+        assert!(
+            union_bytes[addr_len..].iter().all(|&b| b == 0),
+            "trailing union bytes [28..272] must remain zero-initialized"
+        );
+        // SAFETY: `addr` was just written by `init_in6_ifreq`.
+        let sin6 = unsafe { req.ifr_ifru.addr };
+        assert_eq!(sin6.sin6_len, addr_len as u8);
+        assert_eq!(sin6.sin6_family, libc::AF_INET6 as libc::sa_family_t);
+        assert_eq!(sin6.sin6_addr.s6_addr, Ipv6Addr::LOCALHOST.octets());
+    }
+
+    #[test]
+    fn disk_aggregation_filters_fuse_readonly_dmg_and_picks_max_apfs_container() {
+        let unique_fs: HashSet<&str> = SKIP_FSTYPES.iter().copied().collect();
+        assert_eq!(unique_fs.len(), SKIP_FSTYPES.len(), "SKIP_FSTYPES contains duplicates");
+
+        let local = libc::MNT_LOCAL as u32;
+        let rdonly = libc::MNT_RDONLY as u32;
+        let snap = libc::MNT_SNAPSHOT as u32;
+        let mk = |fstype: &str, device: &str, mount: &str, flags: u32, blocks: u64, free: u64| MountEntry {
+            fstype: fstype.to_owned(),
+            device: device.to_owned(),
+            mount_point: mount.to_owned(),
+            flags,
+            block_size: 4096,
+            blocks,
+            blocks_free: free,
+        };
+
+        // All virtual/FUSE/VM/network filesystems must be skipped even with MNT_LOCAL.
+        let skipped_entries: Vec<MountEntry> =
+            ["macfuse", "osxfuse", "fusefs", "lifs", "virtiofs", "prl_fs", "smbfs", "nfs", "webdav", "afpfs"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, fs)| mk(fs, &format!("dev{i}"), &format!("/Volumes/Mount{i}"), local, 5000, 1000))
+                .collect();
+        assert_eq!(aggregate_disks(&skipped_entries), (0, 0));
+
+        // Read-only external DMG under /Volumes/* is skipped, while read-only
+        // sealed root `/` and read-write `/Volumes/ExtSSD` are preserved.
+        let dmg_and_root = vec![
+            mk("apfs", "/dev/disk3s1s1", "/", local | rdonly | snap, 1000, 600),
+            mk("hfs", "/dev/disk6s1", "/Volumes/Installer", local | rdonly, 500, 50),
+            mk("apfs", "/dev/disk7s1", "/Volumes/ReadOnlyDMG", local | rdonly, 800, 100),
+            mk("apfs", "/dev/disk4s1", "/Volumes/ExtSSD", local, 2000, 1500),
+        ];
+        assert_eq!(aggregate_disks(&dmg_and_root), (3000 * 4096, 900 * 4096));
+
+        // APFS container dedup picks the volume with the largest f_blocks
+        // regardless of mount enumeration order (quota subvolume first vs last).
+        let quota_vol = mk("apfs", "/dev/disk3s7", "/Volumes/QuotaSubvol", local, 200, 150);
+        let full_vol = mk("apfs", "/dev/disk3s5", "/System/Volumes/Data", local, 1000, 600);
+        let root_vol = mk("apfs", "/dev/disk3s1s1", "/", local | rdonly | snap, 1000, 600);
+        assert_eq!(aggregate_disks(&[quota_vol.clone(), full_vol.clone()]), (1000 * 4096, 400 * 4096));
+        assert_eq!(aggregate_disks(&[root_vol, full_vol, quota_vol]), (1000 * 4096, 400 * 4096));
+    }
+
+    #[test]
+    fn cpu_percent_resets_baseline_on_source_switch() {
+        let mut c = Collector::default();
+        // First sample establishes baseline -> 0%.
+        assert_eq!(c.cpu_percent_from_sample((CpuSource::ProcessorInfo, (1000, 800))), 0.0);
+        // Same source: delta total=100, delta idle=50 -> 50% busy.
+        assert_eq!(c.cpu_percent_from_sample((CpuSource::ProcessorInfo, (1100, 850))), 50.0);
+        // Switching to HostStats resets baseline and returns 0% instead of spiking.
+        assert_eq!(c.cpu_percent_from_sample((CpuSource::HostStats, (200, 100))), 0.0);
+        // Staying on HostStats: delta total=100, delta idle=60 -> 40% busy.
+        assert_eq!(c.cpu_percent_from_sample((CpuSource::HostStats, (300, 160))), 40.0);
+        // Switching back to ProcessorInfo resets baseline and returns 0%.
+        assert_eq!(c.cpu_percent_from_sample((CpuSource::ProcessorInfo, (5000, 3000))), 0.0);
+        // Next sample on ProcessorInfo: delta total=100, delta idle=25 -> 75% busy.
+        assert_eq!(c.cpu_percent_from_sample((CpuSource::ProcessorInfo, (5100, 3025))), 75.0);
+    }
+
+    #[test]
+    fn uptime_load_and_alldata_overflow_guards() {
+        assert_eq!(uptime_from(0, 1_700_000_000), 0);
+        assert_eq!(uptime_from(2000, 1000), 0);
+        assert_eq!(uptime_from(1000, 1360), 360);
+        // NTP step shifts both wall clock and kern.boottime equally.
+        assert_eq!(uptime_from(1000 + 3600, 1360 + 3600), 360);
+
+        assert_eq!(sanitize_load_sample(0.0), 0.0);
+        assert_eq!(sanitize_load_sample(-0.0), 0.0);
+        assert_eq!(sanitize_load_sample(-2.5), 0.0);
+        assert_eq!(sanitize_load_sample(f64::NAN), 0.0);
+        assert_eq!(sanitize_load_sample(f64::INFINITY), 0.0);
+        assert_eq!(sanitize_load_sample(f64::NEG_INFINITY), 0.0);
+        assert_eq!(sanitize_load_sample(1e40), 0.0);
+        assert_eq!(sanitize_load_sample(f64::MAX), 0.0);
+        assert_eq!(sanitize_load_sample(1.236), 1.24);
+
+        let elem_size = mem::size_of::<libc::ifmibdata>();
+        assert_eq!(alldata_buffer_layout(elem_size * 2, elem_size), Some((6, elem_size * 6)));
+        assert_eq!(alldata_buffer_layout(100, 0), None);
+        assert_eq!(alldata_buffer_layout(usize::MAX, 1), None);
+        assert_eq!(alldata_buffer_layout(usize::MAX, elem_size), None);
     }
 
     #[test]
