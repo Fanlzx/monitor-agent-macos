@@ -1,0 +1,21 @@
+Third-Party Notices and Attribution
+===================================
+
+1. Upstream monitor-probe/agent
+-------------------------------
+This repository is built directly on the upstream `monitor-probe/agent`
+codebase and preserves its full Git history.
+
+Copyright (c) 2026 stqfdyr
+Licensed under the MIT License (see `LICENSE`).
+Source: https://github.com/monitor-probe/agent
+
+2. plutolujh/monitor-macOS (Design & macOS Deployment Reference)
+----------------------------------------------------------------
+Selected macOS adaptation designs (such as `kern.boottime`-based `boot_id`
+construction, macOS `launchd` user-agent deployment layout, and Darwin release
+packaging conventions) reference `plutolujh/monitor-macOS`.
+
+Copyright (c) 2026 plutolujh
+Licensed under the MIT License (see `LICENSE`).
+Source: https://github.com/plutolujh/monitor-macOS

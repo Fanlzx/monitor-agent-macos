@@ -1,13 +1,25 @@
-//! Linux-only metric collection, read directly from /proc and statvfs.
+//! Metric collection: Linux reads directly from /proc and statvfs; macOS lives
+//! in `collect_macos.rs`.
 //! sysinfo is not used: it misreports memory and disk for this purpose.
 
 use std::collections::HashMap;
+#[cfg(target_os = "linux")]
 use std::fs;
 use std::net::{IpAddr, Ipv6Addr};
+#[cfg(target_os = "linux")]
 use std::path::Path;
 use std::time::Instant;
 
 use serde::Serialize;
+
+#[cfg(target_os = "macos")]
+#[path = "collect_macos.rs"]
+mod macos;
+
+#[cfg(target_os = "macos")]
+use macos::skip_iface;
+#[cfg(target_os = "macos")]
+pub use macos::Collector;
 
 /// Interfaces that carry neither this machine's traffic nor its identity:
 /// loopback, container and VM networks, and tunnels whose bytes reach the wire
@@ -30,6 +42,7 @@ use serde::Serialize;
 /// [`counted_elsewhere`] whatever their name; the entries here also keep their
 /// addresses out of [`addresses`], see [`lends_address`]. `--iface` covers
 /// whatever neither catches.
+#[cfg(target_os = "linux")]
 const SKIP_IFACES: &[&str] = &[
     "lo",
     "docker",
@@ -58,6 +71,7 @@ const SKIP_IFACES: &[&str] = &[
 ];
 
 /// Pseudo/virtual filesystems that must not count toward disk totals.
+#[cfg(target_os = "linux")]
 const SKIP_FSTYPES: &[&str] = &[
     "tmpfs",
     "devtmpfs",
@@ -162,7 +176,7 @@ fn hundredths_each<S: serde::Serializer>(values: &[f32; 3], s: S) -> Result<S::O
     values.map(round2).serialize(s)
 }
 
-fn round2(value: f32) -> f64 {
+pub(crate) fn round2(value: f32) -> f64 {
     (f64::from(value) * 100.0).round() / 100.0
 }
 
@@ -206,14 +220,26 @@ impl Ifaces {
         Ok(ifaces)
     }
 
-    fn counts(&self, sys: &Path, name: &str) -> bool {
+    /// The normalized `--iface` specification reported back to the hub.
+    pub(crate) fn spec(&self) -> &str {
+        &self.spec
+    }
+
+    /// Applies `--iface` overrides (`-name` exclusions win over inclusions),
+    /// falling back to `default_counts` when no explicit whitelist was given.
+    pub(crate) fn counts_with(&self, name: &str, default_counts: impl FnOnce() -> bool) -> bool {
         if self.skip.iter().any(|n| n == name) {
             return false;
         }
         if !self.only.is_empty() {
             return self.only.iter().any(|n| n == name);
         }
-        !skip_iface(name) && !is_stacked(name) && !counted_elsewhere(sys, name)
+        default_counts()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn counts(&self, sys: &Path, name: &str) -> bool {
+        self.counts_with(name, || !skip_iface(name) && !is_stacked(name) && !counted_elsewhere(sys, name))
     }
 }
 
@@ -228,7 +254,7 @@ impl Ifaces {
 /// Per-interface counters in the report, summed by the hub, would remove the
 /// loss; an offset kept here would not, as it dies with the process and takes the
 /// traffic of the downtime with it.
-fn epoch<'a>(boot_id: &str, names: impl Iterator<Item = &'a str>) -> String {
+pub(crate) fn epoch<'a>(boot_id: &str, names: impl Iterator<Item = &'a str>) -> String {
     let mut names: Vec<&str> = names.collect();
     names.sort_unstable();
     // A newline cannot occur in an interface name, so no two sets join alike.
@@ -239,6 +265,7 @@ fn epoch<'a>(boot_id: &str, names: impl Iterator<Item = &'a str>) -> String {
     format!("{boot_id}/{digest:016x}")
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Default)]
 pub struct Collector {
     ifaces: Ifaces,
@@ -248,6 +275,7 @@ pub struct Collector {
     prev_net: HashMap<String, (u64, u64)>,
 }
 
+#[cfg(target_os = "linux")]
 impl Collector {
     pub fn new(ifaces: Ifaces) -> Self {
         Self { ifaces, ..Self::default() }
@@ -312,7 +340,7 @@ impl Collector {
 
         Metrics {
             boot_id,
-            iface: self.ifaces.spec.clone(),
+            iface: self.ifaces.spec().to_owned(),
             uptime: uptime(),
             cpu: self.cpu_percent(),
             load: loadavg(),
@@ -348,39 +376,55 @@ impl Collector {
     /// restarted moved backwards. Either would otherwise read as a burst in the
     /// history. Kept in memory only.
     fn net_rate(&mut self, counted: &[(&str, u64, u64)], now: Instant) -> (u64, u64) {
-        let rate = match self.prev_net_at {
-            Some(t) => {
-                let secs = now.saturating_duration_since(t).as_secs_f64();
-                let (rx, tx) = counted
-                    .iter()
-                    .filter_map(|(name, rx, tx)| {
-                        let (prx, ptx) = self.prev_net.get(*name)?;
-                        Some((rx.saturating_sub(*prx), tx.saturating_sub(*ptx)))
-                    })
-                    .fold((0u64, 0u64), |(a, b), (r, t)| (a.saturating_add(r), b.saturating_add(t)));
-                if secs <= 0.0 {
-                    (0, 0)
-                } else {
-                    ((rx as f64 / secs) as u64, (tx as f64 / secs) as u64)
-                }
-            }
-            None => (0, 0),
-        };
-        self.prev_net_at = Some(now);
-        self.prev_net = counted.iter().map(|(n, r, t)| ((*n).to_owned(), (*r, *t))).collect();
-        rate
+        net_rate(&mut self.prev_net_at, &mut self.prev_net, counted, now)
     }
 }
 
+/// Per interface, over those in both samples: one joining brings a lifetime
+/// counter that is not this interval's traffic, and one whose counter
+/// restarted moved backwards. Either would otherwise read as a burst in the
+/// history. Kept in memory only.
+pub(crate) fn net_rate(
+    prev_at: &mut Option<Instant>,
+    prev: &mut HashMap<String, (u64, u64)>,
+    counted: &[(&str, u64, u64)],
+    now: Instant,
+) -> (u64, u64) {
+    let rate = match *prev_at {
+        Some(t) => {
+            let secs = now.saturating_duration_since(t).as_secs_f64();
+            let (rx, tx) = counted
+                .iter()
+                .filter_map(|(name, rx, tx)| {
+                    let (prx, ptx) = prev.get(*name)?;
+                    Some((rx.saturating_sub(*prx), tx.saturating_sub(*ptx)))
+                })
+                .fold((0u64, 0u64), |(a, b), (r, t)| (a.saturating_add(r), b.saturating_add(t)));
+            if secs <= 0.0 {
+                (0, 0)
+            } else {
+                ((rx as f64 / secs) as u64, (tx as f64 / secs) as u64)
+            }
+        }
+        None => (0, 0),
+    };
+    *prev_at = Some(now);
+    *prev = counted.iter().map(|(n, r, t)| ((*n).to_owned(), (*r, *t))).collect();
+    rate
+}
+
+#[cfg(target_os = "linux")]
 fn read_trim(path: impl AsRef<Path>) -> Option<String> {
     fs::read_to_string(path).ok().map(|s| s.trim().to_owned())
 }
 
 /// Parses /proc/meminfo into bytes keyed by field name.
+#[cfg(target_os = "linux")]
 fn meminfo() -> HashMap<String, u64> {
     parse_meminfo(&fs::read_to_string("/proc/meminfo").unwrap_or_default())
 }
 
+#[cfg(target_os = "linux")]
 fn parse_meminfo(text: &str) -> HashMap<String, u64> {
     text.lines()
         .filter_map(|line| {
@@ -395,6 +439,7 @@ fn parse_meminfo(text: &str) -> HashMap<String, u64> {
 /// minus MemFree where the estimate exceeds the total.
 /// sysinfo's `used_memory()` counts page cache as used and reads gigabytes high
 /// on a host that has been up for a while.
+#[cfg(target_os = "linux")]
 fn mem_used(m: &HashMap<String, u64>) -> (u64, u64) {
     let g = |k: &str| m.get(k).copied().unwrap_or(0);
     let total = g("MemTotal");
@@ -418,6 +463,7 @@ fn mem_used(m: &HashMap<String, u64>) -> (u64, u64) {
 /// Subtracting `SwapCached` would imply that pages swapped back in had released
 /// their slots. They have not -- the copy on the device still occupies blocks
 /// until something else claims them -- and the result runs about a fifth low.
+#[cfg(target_os = "linux")]
 fn swap_used(m: &HashMap<String, u64>) -> (u64, u64) {
     let g = |k: &str| m.get(k).copied().unwrap_or(0);
     let total = g("SwapTotal");
@@ -428,7 +474,7 @@ fn swap_used(m: &HashMap<String, u64>) -> (u64, u64) {
 ///
 /// Split out of [`Collector::cpu_percent`] so the arithmetic can be asserted
 /// directly rather than only against a live machine.
-fn busy_percent(prev: (u64, u64), now: (u64, u64)) -> f32 {
+pub(crate) fn busy_percent(prev: (u64, u64), now: (u64, u64)) -> f32 {
     let ((pt, pi), (total, idle)) = (prev, now);
     if total <= pt {
         return 0.0;
@@ -438,10 +484,12 @@ fn busy_percent(prev: (u64, u64), now: (u64, u64)) -> f32 {
     ((dt - di) / dt * 100.0).clamp(0.0, 100.0)
 }
 
+#[cfg(target_os = "linux")]
 fn cpu_jiffies() -> Option<(u64, u64)> {
     parse_cpu_jiffies(&fs::read_to_string("/proc/stat").ok()?)
 }
 
+#[cfg(target_os = "linux")]
 fn parse_cpu_jiffies(text: &str) -> Option<(u64, u64)> {
     let line = text.lines().next()?.strip_prefix("cpu ")?;
     let v: Vec<u64> = line.split_whitespace().filter_map(|f| f.parse().ok()).collect();
@@ -454,6 +502,7 @@ fn parse_cpu_jiffies(text: &str) -> Option<(u64, u64)> {
     Some((v.iter().take(8).sum(), v[3] + v[4]))
 }
 
+#[cfg(target_os = "linux")]
 fn loadavg() -> [f32; 3] {
     let text = fs::read_to_string("/proc/loadavg").unwrap_or_default();
     let mut it = text.split_whitespace();
@@ -461,6 +510,7 @@ fn loadavg() -> [f32; 3] {
     [next(), next(), next()]
 }
 
+#[cfg(target_os = "linux")]
 fn uptime() -> u64 {
     fs::read_to_string("/proc/uptime")
         .ok()
@@ -476,6 +526,7 @@ fn uptime() -> u64 {
 /// machine's address. [`is_stacked`] is not applied here: it answers whether
 /// bytes were already counted lower down, and a bridge holding the host address
 /// is both stacked and this machine.
+#[cfg(target_os = "linux")]
 fn addresses() -> (String, String) {
     let transient = transient_v6(&fs::read_to_string("/proc/net/if_inet6").unwrap_or_default());
     let held: Vec<IpAddr> = if_addrs::get_if_addrs()
@@ -491,12 +542,19 @@ fn addresses() -> (String, String) {
 /// machine's: one the interface lends, not link-local, on an interface that is
 /// up. Link-local addresses sit on every interface that has IPv6; where nothing
 /// public outranks them in [`pick`] they would be reported.
-fn reportable(name: &str, ip: IpAddr, up: bool) -> bool {
+pub(crate) fn reportable(name: &str, ip: IpAddr, up: bool) -> bool {
     let link_local = match ip {
         IpAddr::V4(v4) => v4.is_link_local(),
         IpAddr::V6(v6) => v6.is_unicast_link_local(),
     };
     up && !link_local && lends_address(name, ip)
+}
+
+/// Cloudflare WARP puts a shared global `2606:4700::/32` address on its tunnel
+/// that is not reachable from outside and must never be reported as this host's
+/// own IPv6 address.
+pub(crate) fn is_warp(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(v6) if v6.segments()[..2] == [0x2606, 0x4700])
 }
 
 /// Whether an address on this interface may be the machine's own. A skipped
@@ -509,11 +567,11 @@ fn reportable(name: &str, ip: IpAddr, up: bool) -> bool {
 /// and not reachable from outside. That range is left out on every interface,
 /// whatever the script setting up the tunnel named it -- `wgcf`, `warp`,
 /// `CloudflareWARP` -- since only Cloudflare's own machines hold it natively.
-fn lends_address(name: &str, ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V6(v6) if v6.segments()[..2] == [0x2606, 0x4700] => false,
-        _ => !skip_iface(name) || (name.starts_with("wg") && ip.is_ipv6() && is_public(ip)),
+pub(crate) fn lends_address(name: &str, ip: IpAddr) -> bool {
+    if is_warp(ip) {
+        return false;
     }
+    !skip_iface(name) || (name.starts_with("wg") && ip.is_ipv6() && is_public(ip))
 }
 
 /// A public address before any other, then a stable v6 before a transient
@@ -521,7 +579,7 @@ fn lends_address(name: &str, ip: IpAddr) -> bool {
 /// report a ULA or a proxy's TUN address whenever its interface is listed
 /// ahead of the one holding the public address: an LXC guest with a ULA on
 /// eth0 and its public /128 on eth1 would report the ULA.
-fn pick(held: &[IpAddr], transient: &[Ipv6Addr]) -> (String, String) {
+pub(crate) fn pick(held: &[IpAddr], transient: &[Ipv6Addr]) -> (String, String) {
     let best = |v6: bool| {
         held.iter()
             .filter(|ip| ip.is_ipv6() == v6)
@@ -536,6 +594,7 @@ fn pick(held: &[IpAddr], transient: &[Ipv6Addr]) -> (String, String) {
 /// prefix is after a home line redials), tentative, or failed duplicate
 /// detection. Read from /proc/net/if_inet6, whose fields are address, ifindex,
 /// prefix length, scope, flags and name; if_addrs does not expose the flags.
+#[cfg(target_os = "linux")]
 fn transient_v6(text: &str) -> Vec<Ipv6Addr> {
     // IFA_F_TEMPORARY | IFA_F_DADFAILED | IFA_F_DEPRECATED | IFA_F_TENTATIVE
     const TRANSIENT: u8 = 0x01 | 0x08 | 0x20 | 0x40;
@@ -576,11 +635,12 @@ pub fn is_public(ip: IpAddr) -> bool {
 
 /// Sums the kernel's lifetime byte counters of the counted interfaces, one
 /// count per byte on the wire.
-fn totals(counted: &[(&str, u64, u64)]) -> (u64, u64) {
+pub(crate) fn totals(counted: &[(&str, u64, u64)]) -> (u64, u64) {
     counted.iter().fold((0, 0), |(rx, tx), (_, r, t)| (rx.saturating_add(*r), tx.saturating_add(*t)))
 }
 
 /// `(name, rx bytes, tx bytes)` for each interface in /proc/net/dev.
+#[cfg(target_os = "linux")]
 fn net_dev(text: &str) -> impl Iterator<Item = (&str, u64, u64)> {
     text.lines().skip(2).filter_map(|line| {
         let (name, rest) = line.split_once(':')?;
@@ -591,6 +651,7 @@ fn net_dev(text: &str) -> impl Iterator<Item = (&str, u64, u64)> {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn skip_iface(name: &str) -> bool {
     SKIP_IFACES.iter().any(|p| name.starts_with(p))
 }
@@ -608,26 +669,31 @@ fn skip_iface(name: &str) -> bool {
 /// often sits -- `vmbr0` on Proxmox, `bond0` where two ports form one link,
 /// `pppoe-wan` on a router -- and whether bytes were already counted says
 /// nothing about address ownership.
+#[cfg(target_os = "linux")]
 fn is_stacked(name: &str) -> bool {
     name.contains('.') || ["bond", "br", "vlan", "vmbr", "pppoe-"].iter().any(|p| name.starts_with(p))
 }
 
+#[cfg(target_os = "linux")]
 const SYS_NET: &str = "/sys/class/net";
 
 /// Link types of layer-3 tunnels as `/sys/class/net/<name>/type` prints them:
 /// none (tun, WireGuard, Tailscale), ipip, ip6tnl, sit, gre, ip6gre. Read off
 /// devices of each kind created on a 6.1 kernel. OpenVZ's `venet0`, a
 /// container's only link, is void (65535) and stays out.
+#[cfg(target_os = "linux")]
 const TUNNEL_TYPES: &[&str] = &["65534", "768", "769", "776", "778", "823"];
 
 /// Layer-2 tunnels that name themselves in `uevent`. GRE taps set no DEVTYPE
 /// and are left to [`SKIP_IFACES`].
+#[cfg(target_os = "linux")]
 const TUNNEL_DEVTYPES: &[&str] = &["DEVTYPE=vxlan", "DEVTYPE=geneve"];
 
 /// Devices that relay their ports' bytes and carry none of their own. Named in
 /// `uevent` whether or not a port is attached, unlike the `lower_*` link, so an
 /// LXD bridge whose last container has stopped stays out rather than joining
 /// the sum with its lifetime counter.
+#[cfg(target_os = "linux")]
 const STACKED_DEVTYPES: &[&str] = &["DEVTYPE=bridge", "DEVTYPE=bond"];
 
 /// Whether the kernel shows this interface's bytes counted on another one,
@@ -655,6 +721,7 @@ const STACKED_DEVTYPES: &[&str] = &["DEVTYPE=bridge", "DEVTYPE=bond"];
 /// interface the name rules leave standing. That is one or two NICs on most
 /// hosts; a hundred such interfaces would cost some 400 calls a second. Cache
 /// the answer per ifindex if a host like that turns up.
+#[cfg(target_os = "linux")]
 fn counted_elsewhere(sys: &Path, name: &str) -> bool {
     let dev = sys.join(name);
     let read = |f: &str| fs::read_to_string(dev.join(f)).unwrap_or_default();
@@ -677,6 +744,7 @@ fn counted_elsewhere(sys: &Path, name: &str) -> bool {
 /// A pseudo filesystem, named outright or as a flavour of one such as
 /// `fuse.lxcfs`. Matched against the field rather than by building `"{s}."` per
 /// candidate, which would allocate a few hundred strings per second.
+#[cfg(target_os = "linux")]
 fn skip_fstype(fstype: &str) -> bool {
     SKIP_FSTYPES.iter().any(|s| fstype == *s || fstype.strip_prefix(s).is_some_and(|r| r.starts_with('.')))
 }
@@ -687,10 +755,12 @@ fn skip_fstype(fstype: &str) -> bool {
 /// Re-read every sample rather than cached at startup, otherwise a disk attached
 /// later stays invisible until the agent restarts. /proc/self/mounts is a few
 /// kilobytes.
+#[cfg(target_os = "linux")]
 fn real_mount_points() -> Vec<String> {
     parse_mounts(&fs::read_to_string("/proc/self/mounts").unwrap_or_default())
 }
 
+#[cfg(target_os = "linux")]
 fn mount_rows(text: &str) -> Vec<(&str, &str, &str)> {
     text.lines()
         .filter_map(|line| {
@@ -700,12 +770,14 @@ fn mount_rows(text: &str) -> Vec<(&str, &str, &str)> {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
 fn parse_mounts(text: &str) -> Vec<String> {
     real_mounts(text).into_iter().map(|(_, mount)| mount).collect()
 }
 
 /// [`parse_mounts`] with the key each point was deduplicated by: the source
 /// device, or a ZFS pool.
+#[cfg(target_os = "linux")]
 fn real_mounts(text: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let rows = mount_rows(text);
@@ -760,6 +832,7 @@ fn real_mounts(text: &str) -> Vec<(String, String)> {
 /// /home. Where /home is its own filesystem, `df` on the host and the panel then
 /// disagree by its entire size. Reported at startup in place of
 /// [`hidden_mounts`] where PID 1's table cannot be read.
+#[cfg(target_os = "linux")]
 pub fn shadowed_mounts(text: &str) -> Vec<String> {
     let rows = mount_rows(text);
     rows.iter()
@@ -782,6 +855,7 @@ pub fn shadowed_mounts(text: &str) -> Vec<String> {
 /// separate /home, so `df` as root counts disks the agent never sees. Compared
 /// by device, so a disk hidden at one point and reachable at another counts as
 /// reachable.
+#[cfg(target_os = "linux")]
 pub fn hidden_mounts(host: &str, own: &str) -> Vec<String> {
     let reachable: Vec<String> = real_mounts(own).into_iter().map(|(dev, _)| dev).collect();
     real_mounts(host).into_iter().filter(|(dev, _)| !reachable.contains(dev)).map(|(_, m)| m).collect()
@@ -791,6 +865,7 @@ pub fn hidden_mounts(host: &str, own: &str) -> Vec<String> {
 /// which [`disk_usage`] skips while `df` as root counts them: under the
 /// `install.sh` unit the agent runs as its own user, so a disk mounted below a
 /// directory closed to other users is one of these.
+#[cfg(target_os = "linux")]
 pub fn unreadable_mounts(text: &str) -> Vec<(String, rustix::io::Errno)> {
     parse_mounts(text)
         .into_iter()
@@ -809,6 +884,7 @@ pub fn unreadable_mounts(text: &str) -> Vec<(String, rustix::io::Errno)> {
 /// The one exception is a `fuse.fuse-overlayfs` root that [`real_mounts`]
 /// counts: a stalled daemon blocks this call until it answers again, which
 /// shows the node offline while the container's own filesystem is unusable.
+#[cfg(target_os = "linux")]
 fn disk_usage(mounts: &[String]) -> (u64, u64) {
     let mut total = 0u64;
     let mut used = 0u64;
@@ -826,6 +902,7 @@ fn disk_usage(mounts: &[String]) -> (u64, u64) {
 /// hundreds of kilobytes on a busy host, for a number the kernel already keeps.
 /// TIME_WAIT sockets live in the v4 `tw` counter for both families, so they are
 /// added once.
+#[cfg(target_os = "linux")]
 fn conn_counts() -> (u32, u32) {
     parse_sockstat(
         &fs::read_to_string("/proc/net/sockstat").unwrap_or_default(),
@@ -833,6 +910,7 @@ fn conn_counts() -> (u32, u32) {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn parse_sockstat(v4: &str, v6: &str) -> (u32, u32) {
     let stat = |text: &str, prefix: &str, key: &str| {
         text.lines()
@@ -853,6 +931,7 @@ fn parse_sockstat(v4: &str, v6: &str) -> (u32, u32) {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn proc_count() -> u32 {
     fs::read_dir("/proc")
         .map(|d| {
@@ -863,6 +942,7 @@ fn proc_count() -> u32 {
         .unwrap_or(0)
 }
 
+#[cfg(target_os = "linux")]
 fn cpuinfo() -> (String, u32) {
     let text = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
     let name = text
@@ -880,6 +960,7 @@ fn cpuinfo() -> (String, u32) {
 /// AArch64 cores by MIDR implementer and part, under the names util-linux's
 /// `lscpu-arm.c` gives them. 32-bit Arm cores and the Cortex-M and Cortex-R
 /// microcontroller cores are left out.
+#[cfg(target_os = "linux")]
 const ARM_CPUS: &[(u32, &str, Parts)] = &[
     (
         0x41,
@@ -1026,6 +1107,7 @@ const ARM_CPUS: &[(u32, &str, Parts)] = &[
 ];
 
 /// One implementer's parts, by MIDR part number.
+#[cfg(target_os = "linux")]
 type Parts = &'static [(u32, &'static str)];
 
 /// The name of an AArch64 CPU, decoded as lscpu does it, since its /proc/cpuinfo
@@ -1036,6 +1118,7 @@ type Parts = &'static [(u32, &'static str)];
 /// `Cortex-A55 + Cortex-A76 × 8` reads as eight A76 cores. A part missing
 /// from [`ARM_CPUS`] takes its implementer's name; an unlisted implementer
 /// yields `None`.
+#[cfg(target_os = "linux")]
 fn arm_cpu_name(text: &str) -> Option<String> {
     let hex = |v: &str| u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok();
     let mut vendor = None;
@@ -1059,6 +1142,7 @@ fn arm_cpu_name(text: &str) -> Option<String> {
 
 /// os-release(5): /etc/os-release where it exists, /usr/lib/os-release
 /// otherwise. A value may be quoted either way.
+#[cfg(target_os = "linux")]
 fn os_pretty_name() -> String {
     ["/etc/os-release", "/usr/lib/os-release"]
         .into_iter()
@@ -1071,6 +1155,7 @@ fn os_pretty_name() -> String {
 
 /// The virtualization this system runs under, `none` on bare metal. A
 /// container is named rather than the machine whose kernel it shares.
+#[cfg(target_os = "linux")]
 fn virtualization() -> String {
     let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
     container(Path::new("/"), &mounts)
@@ -1089,6 +1174,7 @@ fn virtualization() -> String {
 /// - LXCFS mounted over /proc, as Proxmox and LXD give their containers. This
 ///   covers an LXC guest booted by OpenRC, which records nothing; the host
 ///   mounts LXCFS elsewhere.
+#[cfg(target_os = "linux")]
 fn container(root: &Path, mounts: &str) -> Option<String> {
     let has = |path: &str| root.join(path).exists();
     if has("proc/vz") && !has("proc/bc") {
@@ -1112,6 +1198,7 @@ fn container(root: &Path, mounts: &str) -> Option<String> {
 /// The hypervisor beneath this system, `None` on bare metal. Xen is asked
 /// first: a PV guest has no CPUID signature, and an HVM guest that offers
 /// Windows the Hyper-V interface presents Microsoft's.
+#[cfg(target_os = "linux")]
 fn hypervisor() -> Option<&'static str> {
     if Path::new("/proc/xen").exists() || Path::new("/sys/hypervisor/type").exists() {
         return Some("xen");
@@ -1125,7 +1212,7 @@ fn hypervisor() -> Option<&'static str> {
 /// provider's to choose -- `KVM`, `QEMU`, `Bochs`, `Alibaba Cloud ECS` -- and
 /// would name one hypervisor several ways. A hypervisor that clears the bit
 /// leaves its guest reported as bare metal.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn platform_hypervisor() -> Option<&'static str> {
     use std::arch::x86_64::__cpuid;
     if __cpuid(1).ecx >> 31 == 0 {
@@ -1156,7 +1243,7 @@ fn platform_hypervisor() -> Option<&'static str> {
 /// ponytail: a provider's bare-metal instance carries the same DMI vendor and
 /// reads as its hypervisor. Telling the two apart takes the SMBIOS
 /// virtual-machine bit, which only root can read.
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", not(target_arch = "x86_64")))]
 fn platform_hypervisor() -> Option<&'static str> {
     if Path::new("/sys/bus/acpi/devices/QEMU0002:00").exists() {
         return Some("kvm");
@@ -1211,8 +1298,10 @@ mod tests {
     /// the same PID left there, and removed with everything in it when dropped,
     /// so a failing test leaves nothing behind either. A mutation run fails
     /// thousands of them.
+    #[cfg(target_os = "linux")]
     struct TempDir(std::path::PathBuf);
 
+    #[cfg(target_os = "linux")]
     impl TempDir {
         fn new(name: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("monitor-agent-{name}-{}", std::process::id()));
@@ -1221,12 +1310,14 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn memory_matches_free_not_sysinfo() {
         // Real /proc/meminfo from a 3.8 GiB host holding 2.5 GiB of cache.
@@ -1249,10 +1340,12 @@ mod tests {
         assert_eq!(su, (1048572 - 987264) * 1024, "must match the `free` swap used column");
     }
 
+    #[cfg(target_os = "linux")]
     fn g_cached(m: &HashMap<String, u64>) -> u64 {
         m.get("Cached").copied().unwrap_or(0)
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn memory_falls_back_when_memavailable_is_absent() {
         let m = parse_meminfo("MemTotal: 1000 kB\nMemFree: 200 kB\nBuffers: 100 kB\nCached: 300 kB\n");
@@ -1260,6 +1353,7 @@ mod tests {
         assert_eq!(mem_used(&HashMap::new()), (0, 0));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn memory_ignores_a_memavailable_above_the_total() {
         // `free` from procps-ng 4.0.4 on this /proc/meminfo shows used 700000.
@@ -1267,6 +1361,7 @@ mod tests {
         assert_eq!(mem_used(&m), (1000000 * 1024, 700000 * 1024));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn cpu_percent_needs_a_baseline_then_uses_deltas() {
         assert_eq!(parse_cpu_jiffies("cpu  40 0 35 925 0 0 0 0 0 0\n"), Some((1000, 925)));
@@ -1286,6 +1381,7 @@ mod tests {
         assert_eq!(Collector::default().cpu_percent(), 0.0);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn socket_counts_come_from_sockstat_not_the_connection_table() {
         let v4 = "sockets: used 226\nTCP: inuse 78 orphan 1 tw 7 alloc 85 mem 119\nUDP: inuse 2 mem 150\n";
@@ -1299,6 +1395,7 @@ mod tests {
     /// An aarch64 /proc/cpuinfo names no model, so the name is looked up the way
     /// lscpu does it. The part number is scoped by its implementer: HiSilicon
     /// reuses ARM's 0xd40, which ARM assigns to Neoverse-V1.
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_arm_cpu_is_named_from_its_implementer_and_part() {
         let core = |implementer: u32, part: u32| {
@@ -1320,6 +1417,7 @@ mod tests {
     }
 
     /// Totals over constructed /proc/net/dev text, with no sysfs to consult.
+    #[cfg(target_os = "linux")]
     fn sum(dev: &str, ifaces: &Ifaces) -> (u64, u64) {
         totals(
             &net_dev(dev).filter(|(n, ..)| ifaces.counts(Path::new("/nonexistent"), n)).collect::<Vec<_>>(),
@@ -1334,6 +1432,7 @@ mod tests {
     ///
     /// `tailscale0` is listed because it is the same tunnel as `wg0` under a
     /// different name.
+    #[cfg(target_os = "linux")]
     #[test]
     fn net_counts_a_wire_byte_once_however_many_devices_book_it() {
         let dev = "Inter-|   Receive\n face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n\
@@ -1359,6 +1458,7 @@ mod tests {
     /// The two questions asked of an interface name, and why one list cannot
     /// answer both: a bridge's bytes are a duplicate, while a bridge's address
     /// may be this machine's only address.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_stacked_device_loses_its_bytes_but_keeps_its_address() {
         for name in ["bond0", "br0", "vmbr0", "eth0.100", "vlan100", "pppoe-wan"] {
@@ -1399,6 +1499,7 @@ mod tests {
     /// macvlan moved into a container loses its `lower_` link there, a NIC in a
     /// bridge is a bridge's port as a VM's tap is, and a VRF's member has a
     /// master but is no bridge's port.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_kernel_tells_a_copy_whatever_the_interface_is_called() {
         let tmp = TempDir::new("sys");
@@ -1444,6 +1545,7 @@ mod tests {
     /// Each kind of container as an unprivileged process sees it. The host of
     /// each kind shows part of the same picture -- /proc/vz beside /proc/bc,
     /// LXCFS mounted outside /proc -- and is no container.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_container_is_named_from_what_an_unprivileged_process_can_read() {
         let tmp = TempDir::new("root");
@@ -1474,6 +1576,7 @@ mod tests {
     /// A router forwards each byte across two real NICs, so only its owner can
     /// name the one facing the provider. A name in `--iface` is counted whatever
     /// the built-in rules say; `-` entries come off the top of either.
+    #[cfg(target_os = "linux")]
     #[test]
     fn iface_names_what_is_counted_over_every_built_in_rule() {
         // 1000 bytes downloaded through the router: in on the WAN port inside
@@ -1522,6 +1625,7 @@ mod tests {
         assert_eq!(e(&["eth1", "eth0"]), e(&["eth0", "eth1"]), "listing order is not a different set");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_reported_address_is_the_public_one_whatever_the_kernel_lists_first() {
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
@@ -1583,6 +1687,7 @@ mod tests {
         assert!(!reportable("eth1", ip("203.0.113.9"), false), "an interface that is down");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_wireguard_link_lends_only_a_public_v6() {
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
@@ -1655,6 +1760,7 @@ mod tests {
     /// Two independent guards reject a mount: its filesystem type, and whether
     /// its source looks like a device. Most entries trip both, so the table
     /// includes a line that only one of them catches.
+    #[cfg(target_os = "linux")]
     #[test]
     fn mounts_drop_pseudo_filesystems_and_duplicate_devices() {
         let mounts = parse_mounts(
@@ -1696,6 +1802,7 @@ mod tests {
     /// but a path resolves to the upper one, so counting the row underneath
     /// would book the tmpfs's size -- half of RAM by default -- as that of a
     /// filesystem statvfs is never asked about.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_shadowed_filesystem_is_not_counted_as_the_one_mounted_over_it() {
         let table = "/dev/vda1 / ext4 rw 0 0\n\
@@ -1716,6 +1823,7 @@ mod tests {
         assert!(hidden_mounts(host, host).is_empty(), "the same namespace hides nothing");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_overlay_root_counts_only_when_nothing_else_does() {
         for root in ["overlay / overlay rw 0 0", "fuse-overlayfs / fuse.fuse-overlayfs rw 0 0"] {
@@ -1731,6 +1839,7 @@ mod tests {
         assert!(parse_mounts("tmpfs / tmpfs rw 0 0\noverlay /var/lib/x/merged overlay rw 0 0\n").is_empty());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn real_host_collection_is_sane() {
         let mut c = Collector::default();
@@ -1771,9 +1880,68 @@ mod tests {
         let busy = c.collect().cpu;
         assert!(busy > 50.0, "{busy}% with every core busy");
     }
+
+    #[test]
+    fn busy_percent_uses_deltas_and_clamps() {
+        assert_eq!(busy_percent((1000, 925), (1100, 950)), 75.0);
+        assert_eq!(busy_percent((1000, 925), (1100, 1025)), 0.0);
+        assert_eq!(busy_percent((1000, 925), (500, 400)), 0.0);
+    }
+
+    #[test]
+    fn ifaces_parse_and_counts_with_respect_precedence() {
+        let default = Ifaces::default();
+        assert!(default.counts_with("en0", || true));
+        assert!(!default.counts_with("lo0", || false));
+
+        let only = Ifaces::parse("en0,bridge0").unwrap();
+        assert!(only.counts_with("bridge0", || false));
+        assert!(!only.counts_with("en1", || true));
+
+        let mixed = Ifaces::parse("en0,en1,-en0").unwrap();
+        assert!(!mixed.counts_with("en0", || true));
+        assert!(mixed.counts_with("en1", || false));
+
+        for bad in ["en0 en1", "-", "en0,-", "--en0"] {
+            assert!(Ifaces::parse(bad).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn pick_prefers_public_then_stable_v6() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let v6 = |s: &str| s.parse::<Ipv6Addr>().unwrap();
+        let held = [ip("10.10.1.5"), ip("fd42::1"), ip("2401:b60:1c::5"), ip("203.0.113.7")];
+        assert_eq!(pick(&held, &[]), ("203.0.113.7".to_owned(), "2401:b60:1c::5".to_owned()));
+
+        let transient = [v6("2409:8a1e:3b41:79f0:a1b2:c3d4:e5f6:718")];
+        let slaac =
+            [ip("2409:8a1e:3b41:79f0:a1b2:c3d4:e5f6:718"), ip("2409:8a1e:3b41:79f0:211:2233:4455:6677")];
+        assert_eq!(
+            pick(&slaac, &transient),
+            (String::new(), "2409:8a1e:3b41:79f0:211:2233:4455:6677".to_owned())
+        );
+        assert_eq!(
+            pick(&slaac[..1], &transient),
+            (String::new(), "2409:8a1e:3b41:79f0:a1b2:c3d4:e5f6:718".to_owned())
+        );
+    }
+
+    #[test]
+    fn warp_addresses_are_excluded_on_every_interface() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(is_warp(ip("2606:4700:110:8a36::1")));
+        assert!(!is_warp(ip("2001:db8::3")));
+        assert!(!is_warp(ip("203.0.113.7")));
+        for name in ["wgcf", "warp", "CloudflareWARP", "en0"] {
+            assert!(!lends_address(name, ip("2606:4700:110:8a36::1")), "WARP under {name}");
+        }
+        assert!(lends_address("warp", ip("2001:db8::3")));
+        assert_eq!(totals(&[("en0", 10, 20), ("en1", 30, 40)]), (40, 60));
+    }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod crosscheck {
     use super::*;
 

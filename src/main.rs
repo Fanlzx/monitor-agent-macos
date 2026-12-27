@@ -31,6 +31,10 @@ struct Args {
 }
 
 fn usage() -> ! {
+    #[cfg(target_os = "macos")]
+    let iface_example = "en0";
+    #[cfg(not(target_os = "macos"))]
+    let iface_example = "eth1,pppoe-wan";
     eprintln!(
         "monitor-agent {}\n\n\
          Usage: monitor-agent --server <url> --token <token> [options]\n\n\
@@ -39,7 +43,7 @@ fn usage() -> ! {
            --token <token>      Node token from the hub panel\n  \
            --interval <secs>    Report interval (default 1)\n  \
            --iface <list>       Count traffic on these interfaces alone, e.g.\n                       \
-                                eth1,pppoe-wan. `-name` removes an interface\n                       \
+                                {iface_example}. `-name` removes an interface\n                       \
                                 from what would be counted. Full names only.\n  \
            --insecure           Allow plain ws:// to a remote hub; the token\n                       \
                                 travels in the clear. Only for a hub reached\n                       \
@@ -246,21 +250,24 @@ async fn main() -> Result<()> {
     // totals. The unit file owns that decision, but the discrepancy must not go
     // unreported. PID 1's table names every disk the sandbox hides; where /proc
     // hides PID 1, this namespace's own table still shows a covered /home.
-    let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
-    match std::fs::read_to_string("/proc/1/mounts") {
-        Ok(host) => {
-            for mount in collect::hidden_mounts(&host, &mounts) {
-                eprintln!("{mount} is not visible to this service and is not counted toward disk totals");
+    #[cfg(target_os = "linux")]
+    {
+        let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+        match std::fs::read_to_string("/proc/1/mounts") {
+            Ok(host) => {
+                for mount in collect::hidden_mounts(&host, &mounts) {
+                    eprintln!("{mount} is not visible to this service and is not counted toward disk totals");
+                }
+            }
+            Err(_) => {
+                for mount in collect::shadowed_mounts(&mounts) {
+                    eprintln!("{mount} is covered by another mount and is not counted toward disk totals");
+                }
             }
         }
-        Err(_) => {
-            for mount in collect::shadowed_mounts(&mounts) {
-                eprintln!("{mount} is covered by another mount and is not counted toward disk totals");
-            }
+        for (mount, e) in collect::unreadable_mounts(&mounts) {
+            eprintln!("{mount} cannot be read ({e}) and is not counted toward disk totals");
         }
-    }
-    for (mount, e) in collect::unreadable_mounts(&mounts) {
-        eprintln!("{mount} cannot be read ({e}) and is not counted toward disk totals");
     }
     let mut collector = Collector::new(args.ifaces);
     // Reported once at startup: an interface summed twice otherwise shows only
@@ -883,7 +890,10 @@ mod tests {
     async fn a_black_holed_address_gives_way_to_the_next_within_the_fallback() {
         let hole = tokio::net::TcpSocket::new_v4().unwrap();
         hole.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let hole = hole.listen(0).unwrap();
+        // Linux `listen(0)` queues 1 connection before dropping further SYNs;
+        // XNU/macOS treats `listen(0)` as `somaxconn` (128), while `listen(1)`
+        // queues 1 connection.
+        let hole = hole.listen(u32::from(cfg!(target_os = "macos"))).unwrap();
         let dead = hole.local_addr().unwrap();
         let _queued = std::net::TcpStream::connect(dead).unwrap();
         let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
