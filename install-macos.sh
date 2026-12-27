@@ -109,7 +109,7 @@ EOF
 # Security, validation, and escaping helpers (macOS bash 3.2 safe)
 # ---------------------------------------------------------------------------
 to_lower() {
-	printf '%s' "$1" | LC_ALL=C tr 'A-Z' 'a-z'
+	printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]'
 }
 
 lower_scheme() {
